@@ -7,6 +7,7 @@ using System.Windows.Media.Imaging;
 using System.Windows.Controls;
 using System.Windows.Interop;
 using System.Windows.Threading;
+using Somning.Core.Engine;
 using Somning.Core.Overlay;
 using Somning.Core.Settings;
 using Somning.Platform.Windows.Audio;
@@ -41,6 +42,11 @@ public partial class SettingsView : Window
     private bool isClosed;
     private bool isWideLayout;
     private bool isResizing;
+    private bool hasUserResized;
+    private double? savedWindowWidth;
+    private double? savedWindowHeight;
+    private bool isLightweight;
+    private bool isApplySuspended;
     private Point resizeStartScreen;
     private double resizeStartWidth;
     private double resizeStartHeight;
@@ -65,9 +71,12 @@ public partial class SettingsView : Window
         original = settings;
         this.devices = devices;
         this.protector = protector;
-        UpdateWorkAreaLimits();
+        savedWindowWidth = settings.SettingsWindowWidth;
+        savedWindowHeight = settings.SettingsWindowHeight;
+        ApplyInitialSize();
         UseBackdropFill(acrylic: false);
         Populate();
+        ApplyLightweightVisuals(LightweightModeCheck.IsChecked == true);
         ProviderCombo.SelectionChanged += (_, _) => UpdateProviderHint();
         DoneButton.Click += (_, _) => Close();
         WireLiveApply();
@@ -86,11 +95,10 @@ public partial class SettingsView : Window
         ResizeGrip.LostMouseCapture += (_, _) =>
         {
             if (!isResizing) return;
-            isResizing = false;
-            RenderGelFrame(force: true);
+            FinishResize();
         };
         Glass.SizeChanged += (_, _) => UpdateGlassGeometry();
-        SourceInitialized += (_, _) => UpdateWorkAreaLimits();
+        SourceInitialized += (_, _) => ApplyInitialSize(); // now against the monitor that really hosts the window
         Loaded += (_, _) =>
         {
             UpdateWorkAreaLimits();
@@ -100,10 +108,11 @@ public partial class SettingsView : Window
                 Height = MaxHeight;
                 SizeToContent = SizeToContent.Manual;
             }
+            CenterInWorkArea();
             UpdateGlassGeometry();
             try
             {
-                CaptureInitialBackdrop();
+                if (!isLightweight) CaptureInitialBackdrop();
             }
             finally
             {
@@ -144,6 +153,7 @@ public partial class SettingsView : Window
     /// <summary>Applies a rendered gel backdrop image, or hides the layer when null.</summary>
     public void ApplyBackdrop(BitmapSource? image)
     {
+        if (isLightweight) image = null;
         BackdropImage.Source = image;
         if (image is not null)
         {
@@ -162,13 +172,68 @@ public partial class SettingsView : Window
     /// </summary>
     public void UseBackdropFill(bool acrylic)
     {
+        if (isLightweight) acrylic = false;
         isAcrylic = acrylic;
         Resources["GlassFill"] = Resources[acrylic ? "GlassFillAcrylic" : "GlassFillSolid"];
         var hasGelImage = acrylic && BackdropImage.Source is not null;
         BackdropHost.Visibility = hasGelImage ? Visibility.Visible : Visibility.Collapsed;
         GlassBody.Opacity = hasGelImage ? 0 : 1;
-        ShadowHost.Visibility = acrylic ? Visibility.Collapsed : Visibility.Visible;
+        ShadowHost.Visibility = acrylic || isLightweight ? Visibility.Collapsed : Visibility.Visible;
         UpdateGlassGeometry();
+    }
+
+    /// <summary>Lightweight mode drops every blur, shadow and gel layer and keeps only the solid glass fill.</summary>
+    private void ApplyLightweightVisuals(bool lightweight)
+    {
+        isLightweight = lightweight;
+        var decoration = lightweight ? Visibility.Collapsed : Visibility.Visible;
+        InnerShadowHost.Visibility = decoration;
+        TopSheen.Visibility = decoration;
+        TopHighlight.Visibility = decoration;
+
+        StopGelAnimation();
+        tiltX = tiltY = tiltVelX = tiltVelY = 0f;
+        capturedDesktop = null;
+        gelBitmap = null;
+        gelBuffer = null;
+        BackdropImage.Source = null;
+
+        if (!lightweight && IsLoaded && IsVisible)
+        {
+            RecaptureBackdropWhileVisible();
+            return;
+        }
+        UseBackdropFill(acrylic: false);
+    }
+
+    /// <summary>The window is already on screen, so it is kept out of the capture to avoid blurring itself.</summary>
+    private void RecaptureBackdropWhileVisible()
+    {
+        var hwnd = new WindowInteropHelper(this).Handle;
+        var excluded = ScreenBackdropSource.ExcludeFromCapture(hwnd);
+        try
+        {
+            if (excluded) _ = DwmFlush(); // the exclusion only takes effect on the next composition
+            CaptureInitialBackdrop();
+        }
+        finally
+        {
+            if (excluded) SetWindowDisplayAffinity(hwnd, WdaNone);
+        }
+        if (BackdropImage.Source is null) UseBackdropFill(acrylic: false);
+    }
+
+    private const uint WdaNone = 0;
+
+    [DllImport("user32.dll")] private static extern bool SetWindowDisplayAffinity(nint hWnd, uint affinity);
+    [DllImport("dwmapi.dll")] private static extern int DwmFlush();
+
+    /// <summary>Shows live download/reload progress of the local model; null or blank hides the line.</summary>
+    public void SetModelStatus(string? message)
+    {
+        var hasMessage = !string.IsNullOrWhiteSpace(message);
+        ModelStatusText.Text = hasMessage ? message : string.Empty;
+        ModelStatusText.Visibility = hasMessage ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void UpdateGlassGeometry()
@@ -199,7 +264,7 @@ public partial class SettingsView : Window
 
     private void RenderGelFrame(bool force)
     {
-        if (isClosed || ActualWidth <= 0 || ActualHeight <= 0) return;
+        if (isClosed || isLightweight || ActualWidth <= 0 || ActualHeight <= 0) return;
         if (PresentationSource.FromVisual(this) is null) return;
         var now = Stopwatch.GetTimestamp();
         if (!force && now - lastGelFrameTicks < GelFrameTicks) return;
@@ -224,7 +289,7 @@ public partial class SettingsView : Window
 
     private void StartGelAnimation()
     {
-        if (gelAnimating || isClosed) return;
+        if (gelAnimating || isClosed || isLightweight) return;
         gelAnimating = true;
         CompositionTarget.Rendering += OnGelAnimationFrame;
     }
@@ -279,6 +344,32 @@ public partial class SettingsView : Window
         var work = GetWorkAreaDip();
         MaxWidth = Math.Max(MinWidth, work.Width - 16);
         MaxHeight = Math.Max(MinHeight, work.Height - 16);
+    }
+
+    private void ApplyInitialSize()
+    {
+        UpdateWorkAreaLimits();
+        var work = GetWorkAreaDip();
+        var size = SettingsWindowSizing.ComputeInitialSize(
+            original.SettingsWindowWidth, original.SettingsWindowHeight, work.Width, work.Height);
+        Width = size.Width;
+        if (size is { UseManualSize: true, Height: { } height })
+        {
+            ContentRow.Height = new GridLength(1, GridUnitType.Star);
+            SizeToContent = SizeToContent.Manual;
+            Height = height;
+            return;
+        }
+        ContentRow.Height = GridLength.Auto;
+        SizeToContent = SizeToContent.Height;
+    }
+
+    private void CenterInWorkArea()
+    {
+        var work = GetWorkAreaDip();
+        var height = SizeToContent == SizeToContent.Manual && double.IsFinite(Height) ? Height : ActualHeight;
+        Left = work.Left + Math.Max(0, (work.Width - Width) / 2);
+        Top = work.Top + Math.Max(0, (work.Height - height) / 2);
     }
 
     private Rect GetWorkAreaDip()
@@ -336,6 +427,7 @@ public partial class SettingsView : Window
         var provider = Array.IndexOf(ProviderIds, original.CloudProvider?.ToLowerInvariant());
         ProviderCombo.SelectedIndex = provider < 0 ? 0 : provider;
         ApiKeyBox.Password = string.IsNullOrEmpty(original.EncryptedApiKey) ? string.Empty : StoredKeyMask;
+        PopulateLocalModels(LocalModelCatalog.EffectiveProfile(original.LightweightMode, original.LocalModelProfile));
         VocabularyBox.Text = original.CustomVocabulary ?? string.Empty;
         AutoPasteCheck.IsChecked = original.AutoPaste;
         SoundCuesCheck.IsChecked = original.PlaySoundCues;
@@ -344,6 +436,7 @@ public partial class SettingsView : Window
         PreserveLanguageCheck.IsChecked = original.PreserveInputLanguage;
         StartWithWindowsCheck.IsChecked = original.StartWithWindows;
         CheckForUpdatesCheck.IsChecked = original.CheckForUpdates;
+        LightweightModeCheck.IsChecked = original.LightweightMode;
     }
 
     private void WireLiveApply()
@@ -355,6 +448,9 @@ public partial class SettingsView : Window
         ProviderCombo.SelectionChanged += Changed;
         SoundThemeCombo.SelectionChanged += Changed;
         DropStyleCombo.SelectionChanged += Changed;
+        LocalModelCombo.SelectionChanged += Changed;
+        LightweightModeCheck.Checked += (_, _) => OnLightweightToggled(true);
+        LightweightModeCheck.Unchecked += (_, _) => OnLightweightToggled(false);
         foreach (var check in new[] { AutoPasteCheck, SoundCuesCheck, PreserveLanguageCheck, StartWithWindowsCheck, CheckForUpdatesCheck })
         {
             check.Checked += Changed;
@@ -364,9 +460,29 @@ public partial class SettingsView : Window
         ApiKeyBox.PasswordChanged += Typing;
     }
 
+    private void OnLightweightToggled(bool lightweight)
+    {
+        var (from, to) = lightweight
+            ? (LocalModelProfiles.Standard, LocalModelProfiles.Light)
+            : (LocalModelProfiles.Light, LocalModelProfiles.Standard);
+        // Model and mode change together, so listeners get one update instead of two model reloads.
+        isApplySuspended = true;
+        try
+        {
+            if (SelectedLocalModel() == from) SelectLocalModel(to);
+        }
+        finally
+        {
+            isApplySuspended = false;
+        }
+        ApplyNow();
+        ApplyLightweightVisuals(lightweight);
+    }
+
     private void FlushPendingApply()
     {
-        if (!applyTimer.IsEnabled) return;
+        var sizeChanged = RememberResizedSize();
+        if (!applyTimer.IsEnabled && !sizeChanged) return;
         applyTimer.Stop();
         ApplyNow();
     }
@@ -374,7 +490,7 @@ public partial class SettingsView : Window
     /// <summary>Applies the current form when valid. Invalid shortcut combinations are shown but never applied.</summary>
     private void ApplyNow()
     {
-        if (isClosed || !ValidateHotkeys()) return;
+        if (isClosed || isApplySuspended || !ValidateHotkeys()) return;
         var updated = BuildUpdated();
         original = updated;
         Saved?.Invoke(updated);
@@ -396,10 +512,27 @@ public partial class SettingsView : Window
         DropStyleCombo.SelectedIndex = index < 0 ? 0 : index;
     }
 
+    private void PopulateLocalModels(string selectedProfile)
+    {
+        foreach (var (id, displayName) in LocalModelProfiles.All)
+            LocalModelCombo.Items.Add(new ComboBoxItem { Content = displayName, Tag = id });
+        SelectLocalModel(selectedProfile);
+    }
+
+    private void SelectLocalModel(string profile)
+    {
+        var index = Array.FindIndex(LocalModelProfiles.All, model => model.Id == LocalModelProfiles.Normalize(profile));
+        LocalModelCombo.SelectedIndex = index < 0 ? 0 : index;
+    }
+
+    private string SelectedLocalModel() =>
+        LocalModelProfiles.Normalize((LocalModelCombo.SelectedItem as ComboBoxItem)?.Tag as string);
+
     private void UpdateProviderHint()
     {
         var cloud = ProviderCombo.SelectedIndex > 0;
         ApiKeyBox.IsEnabled = cloud;
+        LocalModelCombo.IsEnabled = !cloud;
         ProviderHint.Text = cloud
             ? "O áudio é enviado ao provedor escolhido. A chave fica criptografada (DPAPI) no seu usuário do Windows."
             : "Tudo roda neste computador, offline, com o modelo Whisper local.";
@@ -434,7 +567,11 @@ public partial class SettingsView : Window
             CheckForUpdates = CheckForUpdatesCheck.IsChecked == true,
             CustomVocabulary = VocabularyBox.Text.Trim(),
             CloudProvider = providerIndex > 0 && providerIndex < ProviderIds.Length ? ProviderIds[providerIndex] : "none",
-            EncryptedApiKey = encrypted
+            EncryptedApiKey = encrypted,
+            LightweightMode = LightweightModeCheck.IsChecked == true,
+            LocalModelProfile = SelectedLocalModel(),
+            SettingsWindowWidth = savedWindowWidth,
+            SettingsWindowHeight = savedWindowHeight
         };
         if (!HotkeyBindings.TryValidate(updated, out var error)) throw new InvalidOperationException(error);
         return updated;
@@ -611,16 +748,34 @@ public partial class SettingsView : Window
         var maxHeight = Math.Max(MinHeight, Math.Min(MaxHeight, work.Bottom - Top));
         Width = Math.Clamp(resizeStartWidth + dx, MinWidth, maxWidth);
         Height = Math.Clamp(resizeStartHeight + dy, MinHeight, maxHeight);
+        hasUserResized = true;
         RenderGelFrame(force: true);
     }
 
     private void EndResize(object sender, MouseButtonEventArgs e)
     {
         if (!isResizing) return;
-        isResizing = false;
+        FinishResize();
+        e.Handled = true;
+    }
+
+    private void FinishResize()
+    {
+        isResizing = false; // first: releasing the capture re-enters through LostMouseCapture
         if (ResizeGrip.IsMouseCaptured) ResizeGrip.ReleaseMouseCapture();
         RenderGelFrame(force: true);
-        e.Handled = true;
+        if (RememberResizedSize()) ApplyNow();
+    }
+
+    /// <summary>Records the size only after a manual resize, so an automatic size is never persisted. True when it changed.</summary>
+    private bool RememberResizedSize()
+    {
+        if (!hasUserResized || ActualWidth <= 0 || ActualHeight <= 0) return false;
+        double width = Math.Round(ActualWidth), height = Math.Round(ActualHeight);
+        if (savedWindowWidth == width && savedWindowHeight == height) return false;
+        savedWindowWidth = width;
+        savedWindowHeight = height;
+        return true;
     }
 
     private void UpdateResponsiveLayout(double width)

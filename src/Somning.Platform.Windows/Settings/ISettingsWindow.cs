@@ -10,4 +10,5 @@ public interface ISettingsWindow : IDisposable
     bool IsCapturingHotkey { get; }
     void Show(UserSettings currentSettings, Action<UserSettings> onSave);
     void Close();
+    void SetModelStatus(string? message) { }
 }

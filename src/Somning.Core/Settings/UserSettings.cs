@@ -20,4 +20,8 @@ public sealed record UserSettings
     public string CustomVocabulary { get; init; } = string.Empty;
     public int TapThresholdMs { get; init; } = 300;
     public string Language { get; init; } = "pt-BR";
+    public bool LightweightMode { get; init; } = false;
+    public string LocalModelProfile { get; init; } = "standard";
+    public double? SettingsWindowWidth { get; init; }
+    public double? SettingsWindowHeight { get; init; }
 }

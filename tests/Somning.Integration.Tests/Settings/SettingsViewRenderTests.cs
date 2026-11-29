@@ -1,8 +1,10 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
+using Somning.Core.Engine;
 using Somning.Core.Overlay;
 using Somning.Core.Settings;
 using Somning.Platform.Windows.Audio;
@@ -310,8 +312,143 @@ public sealed class SettingsViewRenderTests
             host.Measure(new Size(view.Width, double.PositiveInfinity));
             return host.DesiredSize;
         });
-        // 820 leaves room for the sound theme selector, the drop style selector and the keyboard-language option.
-        Assert.InRange(size.Height, 300, 820);
+        // 900 leaves room for the sound theme, drop style, keyboard-language, local model and lightweight mode options.
+        Assert.InRange(size.Height, 300, 900);
+    }
+
+    private static readonly string[] LightweightHiddenLayers =
+        ["BackdropHost", "InnerShadowHost", "ShadowHost", "TopSheen", "TopHighlight"];
+
+    private static Visibility[] LayerVisibility(SettingsView view) =>
+        LightweightHiddenLayers.Select(name => ((UIElement)view.FindName(name)).Visibility).ToArray();
+
+    private static string? SelectedModel(SettingsView view) =>
+        (((ComboBox)view.FindName("LocalModelCombo")).SelectedItem as ComboBoxItem)?.Tag as string;
+
+    [Fact]
+    public void LightweightMode_FromSettings_HidesVisualLayersEvenWhenBackdropIsRequested()
+    {
+        var result = RunSta(() =>
+        {
+            var view = new SettingsView(new UserSettings { LightweightMode = true }, Devices, new FakeProtector());
+            view.UseBackdropFill(true);
+            view.ApplyBackdrop(new WriteableBitmap(4, 4, 96, 96, PixelFormats.Pbgra32, null));
+            return (layers: LayerVisibility(view), opacity: ((UIElement)view.FindName("GlassBody")).Opacity,
+                solidFill: ReferenceEquals(view.Resources["GlassFill"], view.Resources["GlassFillSolid"]),
+                model: SelectedModel(view));
+        });
+
+        Assert.All(result.layers, visibility => Assert.Equal(Visibility.Collapsed, visibility));
+        Assert.Equal(1.0, result.opacity);
+        Assert.True(result.solidFill);
+        Assert.Equal(LocalModelProfiles.Light, result.model);
+    }
+
+    [Fact]
+    public void LightweightMode_Toggle_SwitchesModelAndLayersWithOneApplyEach()
+    {
+        var result = RunSta(() =>
+        {
+            var view = new SettingsView(new UserSettings(), Devices, new FakeProtector());
+            var saved = new List<UserSettings>();
+            view.Saved += saved.Add;
+            var check = (ToggleButton)view.FindName("LightweightModeCheck");
+
+            check.IsChecked = true;
+            var layersOn = LayerVisibility(view);
+            check.IsChecked = false;
+            var decorationsOff = new[] { "InnerShadowHost", "ShadowHost", "TopSheen", "TopHighlight" }
+                .Select(name => ((UIElement)view.FindName(name)).Visibility).ToArray();
+            return (layersOn, decorationsOff, saved);
+        });
+
+        Assert.All(result.layersOn, visibility => Assert.Equal(Visibility.Collapsed, visibility));
+        Assert.All(result.decorationsOff, visibility => Assert.Equal(Visibility.Visible, visibility));
+        Assert.Equal(2, result.saved.Count);
+        Assert.True(result.saved[0].LightweightMode);
+        Assert.Equal(LocalModelProfiles.Light, result.saved[0].LocalModelProfile);
+        Assert.False(result.saved[1].LightweightMode);
+        Assert.Equal(LocalModelProfiles.Standard, result.saved[1].LocalModelProfile);
+    }
+
+    [Fact]
+    public void LightweightMode_Toggle_KeepsUltraLightChoice()
+    {
+        var result = RunSta(() =>
+        {
+            var settings = new UserSettings { LocalModelProfile = LocalModelProfiles.UltraLight };
+            var view = new SettingsView(settings, Devices, new FakeProtector());
+            var check = (ToggleButton)view.FindName("LightweightModeCheck");
+            check.IsChecked = true;
+            var on = SelectedModel(view);
+            check.IsChecked = false;
+            return (on, off: SelectedModel(view));
+        });
+
+        Assert.Equal(LocalModelProfiles.UltraLight, result.on);
+        Assert.Equal(LocalModelProfiles.UltraLight, result.off);
+    }
+
+    [Fact]
+    public void BuildUpdated_RoundTripsLightweightModelAndWindowSize()
+    {
+        var original = new UserSettings
+        {
+            LightweightMode = true, LocalModelProfile = LocalModelProfiles.UltraLight,
+            SettingsWindowWidth = 520, SettingsWindowHeight = 610
+        };
+
+        var updated = RunSta(() => new SettingsView(original, Devices, new FakeProtector()).BuildUpdated());
+
+        Assert.Equal(original, updated);
+    }
+
+    [Fact]
+    public void BuildUpdated_WithoutManualResize_KeepsWindowSizeUnset()
+    {
+        var updated = RunSta(() => new SettingsView(new UserSettings(), Devices, new FakeProtector()).BuildUpdated());
+
+        Assert.Null(updated.SettingsWindowWidth);
+        Assert.Null(updated.SettingsWindowHeight);
+    }
+
+    [Theory]
+    [InlineData("none", true)]
+    [InlineData("groq", false)]
+    public void LocalModelCombo_IsEnabledOnlyForLocalProvider(string provider, bool expected)
+    {
+        var enabled = RunSta(() =>
+        {
+            var view = new SettingsView(new UserSettings { CloudProvider = provider }, Devices, new FakeProtector());
+            return ((UIElement)view.FindName("LocalModelCombo")).IsEnabled;
+        });
+
+        Assert.Equal(expected, enabled);
+    }
+
+    [Fact]
+    public void SetModelStatus_ShowsMessageAndCollapsesWhenCleared()
+    {
+        var result = RunSta(() =>
+        {
+            var view = new SettingsView(new UserSettings(), Devices, new FakeProtector());
+            var status = (TextBlock)view.FindName("ModelStatusText");
+            var initial = status.Visibility;
+            view.SetModelStatus("Baixando modelo… 42%");
+            var shown = status.Visibility;
+            var text = status.Text;
+            view.SetModelStatus(null);
+            var afterNull = status.Visibility;
+            view.SetModelStatus("Recarregando");
+            view.SetModelStatus(string.Empty);
+            return (initial, shown, text, afterNull, afterEmpty: status.Visibility);
+        });
+
+        Assert.Equal(Visibility.Collapsed, result.initial);
+        Assert.Equal(Visibility.Visible, result.shown);
+        Assert.Equal("Baixando modelo… 42%", result.text);
+        Assert.Equal(Visibility.Collapsed, result.afterNull);
+        Assert.Equal(Visibility.Collapsed, result.afterEmpty);
     }
 
     /// <summary>Renders the settings content over a synthetic wallpaper; in acrylic mode the area behind the glass is blurred to simulate the backdrop.</summary>

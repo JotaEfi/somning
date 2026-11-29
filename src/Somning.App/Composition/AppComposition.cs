@@ -49,6 +49,20 @@ public sealed class AppComposition : IAsyncDisposable
     private readonly HookLivenessWatchdog hookWatchdog;
     private CancellationTokenSource? watchdogCts;
     private Task watchdogTask = Task.CompletedTask;
+    private readonly object modelSwitchLock = new();
+    private CancellationTokenSource? modelSwitchCts;
+    private CancellationTokenSource? startupDownloadCts;
+    private Task modelSwitch = Task.CompletedTask;
+    private volatile LocalEngineSelection? activeSelection;
+    private bool engineStartRequested;
+
+    private sealed record LocalEngineSelection(string Backend, LocalModelSpec Spec);
+
+    /// <summary>Reports inline: Progress&lt;T&gt; posts to the pool, so a late percentage could overwrite the final status.</summary>
+    private sealed class InlineProgress(Action<ModelDownloadProgress> report) : IProgress<ModelDownloadProgress>
+    {
+        public void Report(ModelDownloadProgress value) => report(value);
+    }
 
     public AppComposition(Func<IAudioSource> audioSourceFactory, ISettingsStore? settingsStore = null, DynamicAudioSourceFactory? dynamicAudio = null, IAutostartManager? autostartManager = null, PowerSessionListener? powerListener = null)
     {
@@ -108,6 +122,7 @@ public sealed class AppComposition : IAsyncDisposable
             PowerListener.Resumed += OnSystemResumed;
             PowerListener.SessionLocked += OnSessionLocked;
             PowerListener.SessionUnlocked += OnSessionUnlocked;
+            PowerListener.SessionEnding += OnSessionEnding;
         }
     }
 
@@ -161,6 +176,9 @@ public sealed class AppComposition : IAsyncDisposable
     {
         Hook.ConfigureHotkeys(updated);
         Hook.PreserveInputLanguage = updated.PreserveInputLanguage;
+        var previousSelection = SelectLocalEngine(Settings);
+        var updatedSelection = SelectLocalEngine(updated);
+        bool isLeavingCloud = UsesCloud(Settings) && !UsesCloud(updated);
         Settings = updated;
         _ = SettingsStore.SaveAsync(updated);
         AutoPasteEnabled = updated.AutoPaste;
@@ -178,6 +196,84 @@ public sealed class AppComposition : IAsyncDisposable
         }
         Log.Information("Settings updated. Mic={Mic} AutoPaste={AutoPaste} SoundCues={SoundCues} StartWithWindows={StartWithWindows} Provider={Provider}",
             updated.MicrophoneDeviceId, updated.AutoPaste, updated.PlaySoundCues, updated.StartWithWindows, updated.CloudProvider);
+        // Startup skips the download for cloud users, so going local fetches it now (no-op when the engine is ready).
+        if (updatedSelection != previousSelection || isLeavingCloud) BeginLocalModelSwitch(updatedSelection);
+    }
+
+    private static LocalEngineSelection SelectLocalEngine(UserSettings settings)
+    {
+        var profile = LocalModelCatalog.EffectiveProfile(settings.LightweightMode, settings.LocalModelProfile);
+        var backend = LocalModelCatalog.ResolveBackend(settings.LightweightMode, StartupBackend());
+        return new LocalEngineSelection(backend, LocalModelCatalog.Resolve(profile, backend));
+    }
+
+    /// <summary>Supersedes any pending switch. Switches run one after the other, so two never share a partial download.</summary>
+    private void BeginLocalModelSwitch(LocalEngineSelection target)
+    {
+        lock (modelSwitchLock)
+        {
+            // Before StartEngineInBackground there is nothing to reload: startup reads the saved settings.
+            if (!engineStartRequested || lifetime.IsCancellationRequested) return;
+            modelSwitchCts?.Cancel();
+            startupDownloadCts?.Cancel(); // Startup re-reads Settings and downloads the newly selected model instead.
+            var cts = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+            var previous = modelSwitch;
+            modelSwitchCts = cts;
+            modelSwitch = Task.Run(() => SwitchLocalModelAsync(target, previous, cts), CancellationToken.None);
+        }
+    }
+
+    private async Task SwitchLocalModelAsync(LocalEngineSelection target, Task previous, CancellationTokenSource cts)
+    {
+        var ct = cts.Token;
+        try
+        {
+            await previous.ConfigureAwait(false); // Never faults: this method handles every exception.
+            await engineStart.WaitAsync(ct).ConfigureAwait(false);
+            if (target == activeSelection && Engine.Status == EngineStatus.Ready)
+            {
+                ReportModelStatus(null, ct);
+                return;
+            }
+            await EnsureModelSpecAvailableAsync(target.Spec, ct).ConfigureAwait(false);
+            ReportModelStatus("Carregando modelo...", ct);
+            await Engine.ReloadAsync(target.Backend, target.Spec.FileName, ct).ConfigureAwait(false);
+            activeSelection = target;
+            Log.Information("Local model switched backend={Backend} model={Model}", target.Backend, target.Spec.FileName);
+            ReportModelStatus(null, ct);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            Log.Debug("Local model switch to {Model} was superseded", target.Spec.FileName);
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Local model switch failed backend={Backend} model={Model}", target.Backend, target.Spec.FileName);
+            ReportModelStatus(DescribeModelFailure(ex), ct);
+        }
+        finally
+        {
+            lock (modelSwitchLock)
+            {
+                if (ReferenceEquals(modelSwitchCts, cts)) modelSwitchCts = null;
+            }
+            cts.Dispose();
+        }
+    }
+
+    private static string DescribeModelFailure(Exception failure) => failure switch
+    {
+        ModelChecksumMismatchException => "O modelo baixado está corrompido. Tente novamente.",
+        ModelDownloadFailedException => "Não foi possível baixar o modelo. Verifique sua conexão e tente novamente.",
+        _ => "Não foi possível carregar o modelo selecionado."
+    };
+
+    /// <summary>A superseded operation stays silent so it cannot overwrite the status of the one that replaced it.</summary>
+    private void ReportModelStatus(string? message, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested) return;
+        try { SettingsWindow?.SetModelStatus(message); }
+        catch (Exception ex) { Log.Debug(ex, "Model status could not be shown"); }
     }
 
     /// <summary>
@@ -316,8 +412,12 @@ public sealed class AppComposition : IAsyncDisposable
     /// </summary>
     public Task StartEngineInBackground()
     {
-        engineStart = Task.Run(RunEngineStartAsync);
-        return engineStart;
+        lock (modelSwitchLock)
+        {
+            engineStartRequested = true;
+            engineStart = Task.Run(RunEngineStartAsync);
+            return engineStart;
+        }
     }
 
     /// <summary>
@@ -337,31 +437,105 @@ public sealed class AppComposition : IAsyncDisposable
 
     public ModelDownloadManager ModelDownloader { get; } = new();
 
-    public async Task EnsureModelAvailableAsync(CancellationToken cancellationToken = default)
+    /// <summary>Downloads the model when it is missing, reporting whole percentages. Download failures are thrown.</summary>
+    public async Task EnsureModelSpecAvailableAsync(LocalModelSpec spec, CancellationToken cancellationToken = default)
     {
-        var modelPath = Path.Combine(SomningPaths.ModelsDir, EngineDefaults.ModelFile);
+        ArgumentNullException.ThrowIfNull(spec);
+        var modelPath = Path.Combine(SomningPaths.ModelsDir, spec.FileName);
         if (File.Exists(modelPath)) return;
 
+        var (downloadUri, sha256) = DownloadOverride(spec) ?? (spec.DownloadUri, spec.Sha256);
+        int lastPercent = -1;
+        var progress = new InlineProgress(p =>
+        {
+            int percent = (int)p.Percent;
+            if (percent == lastPercent) return;
+            lastPercent = percent;
+            Log.Debug("Model download progress: {Percent}%", percent);
+            ReportModelStatus($"Baixando modelo... {percent}%", cancellationToken);
+        });
+        await ModelDownloader.DownloadAsync(downloadUri, modelPath, sha256, progress, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>SOMNING_MODEL_DOWNLOAD_URL/SHA256 keep overriding where the default model comes from.</summary>
+    private static (Uri DownloadUri, string Sha256)? DownloadOverride(LocalModelSpec spec)
+    {
         var downloadUrl = Environment.GetEnvironmentVariable("SOMNING_MODEL_DOWNLOAD_URL");
         var sha256 = Environment.GetEnvironmentVariable("SOMNING_MODEL_SHA256");
+        if (spec.FileName != EngineDefaults.ModelFile || string.IsNullOrEmpty(sha256)) return null;
+        return Uri.TryCreate(downloadUrl, UriKind.Absolute, out var uri) ? (uri, sha256) : null;
+    }
 
-        if (string.IsNullOrEmpty(downloadUrl) || string.IsNullOrEmpty(sha256)) return;
+    private static bool UsesCloud(UserSettings settings) => CloudProvider.IsCloud(CloudProvider.Normalize(settings.CloudProvider));
 
-        try
+    /// <summary>Cloud users never pay for an unrequested local download; harness builds never reach the real model host.</summary>
+    private bool MayDownloadAtStartup(LocalModelSpec spec)
+    {
+        if (UsesCloud(Settings)) return false;
+#if SOMNING_TEST_HARNESS
+        return DownloadOverride(spec) is not null;
+#else
+        _ = spec;
+        return true;
+#endif
+    }
+
+    /// <summary>The overlay is shared with the dictation droplet, which always wins over model notices.</summary>
+    private void UpdateModelNotice(bool show)
+    {
+        if (Host.State.Capture is not null) return;
+        if (show) Overlay?.ShowNotice(OverlayNoticeKind.ModelMissing);
+        else Overlay?.Hide();
+    }
+
+    /// <summary>
+    /// Makes the selected model available before the first worker starts. A settings change during the download
+    /// cancels it and the new selection is prepared instead; a failed download still lets the engine report its state.
+    /// FailureStatus is what the settings window shows if the engine then fails to start.
+    /// </summary>
+    private async Task<(LocalEngineSelection Selection, string? FailureStatus)> PrepareStartupModelAsync()
+    {
+        const string LoadFailure = "Não foi possível carregar o modelo selecionado.";
+        while (true)
         {
-            Overlay?.ShowNotice(OverlayNoticeKind.ModelMissing);
-            var progress = new Progress<ModelDownloadProgress>(p =>
+            lifetime.Token.ThrowIfCancellationRequested();
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+            LocalEngineSelection selection;
+            lock (modelSwitchLock)
             {
-                Log.Debug("Model download progress: {Percent:F1}%", p.Percent);
-            });
-
-            await ModelDownloader.DownloadAsync(new Uri(downloadUrl), modelPath, sha256, progress, cancellationToken)
-                .ConfigureAwait(false);
-            Overlay?.Hide();
-        }
-        catch (Exception ex)
-        {
-            Log.Warning(ex, "Automatic model download failed");
+                selection = SelectLocalEngine(Settings);
+                startupDownloadCts = cts;
+            }
+            try
+            {
+                if (File.Exists(Path.Combine(SomningPaths.ModelsDir, selection.Spec.FileName))) return (selection, LoadFailure);
+                if (!MayDownloadAtStartup(selection.Spec))
+                {
+                    Log.Information("Local model {Model} is missing; startup download skipped", selection.Spec.FileName);
+                    return (selection, UsesCloud(Settings) ? null : LoadFailure);
+                }
+                UpdateModelNotice(show: true);
+                await EnsureModelSpecAvailableAsync(selection.Spec, cts.Token).ConfigureAwait(false);
+                UpdateModelNotice(show: false);
+                ReportModelStatus("Carregando modelo...", cts.Token);
+                return (selection, LoadFailure);
+            }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested && !lifetime.IsCancellationRequested)
+            {
+                Log.Information("Startup model download superseded by a settings change");
+                UpdateModelNotice(show: false);
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                Log.Warning(ex, "Automatic model download failed");
+                var failure = DescribeModelFailure(ex);
+                ReportModelStatus(failure, cts.Token);
+                return (selection, failure);
+            }
+            finally
+            {
+                lock (modelSwitchLock) startupDownloadCts = null;
+            }
         }
     }
 
@@ -380,12 +554,15 @@ public sealed class AppComposition : IAsyncDisposable
 
     private async Task RunEngineStartAsync()
     {
+        string? failureStatus = null;
         try
         {
-            await EnsureModelAvailableAsync(lifetime.Token).ConfigureAwait(false);
-            await Engine.StartAsync(StartupBackend(), lifetime.Token).ConfigureAwait(false);
+            (var selection, failureStatus) = await PrepareStartupModelAsync().ConfigureAwait(false);
+            await Engine.StartAsync(selection.Backend, lifetime.Token, selection.Spec.FileName).ConfigureAwait(false);
             if (Engine.Status == EngineStatus.Ready && Engine.Session is { } session)
             {
+                activeSelection = selection;
+                ReportModelStatus(null, lifetime.Token);
                 Log.Information("engine ready backend={Backend} load_ms={LoadMs} warm_ms={WarmMs}",
                     session.Backend, session.LoadMs, session.WarmMs);
                 Host.Notify("engine_ready");
@@ -393,12 +570,14 @@ public sealed class AppComposition : IAsyncDisposable
             else
             {
                 Log.Error("engine failed to start status={Status}", Engine.Status);
+                ReportModelStatus(failureStatus, lifetime.Token); // Never leaves "Carregando modelo..." on screen.
             }
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
         catch (Exception ex)
         {
             Log.Error(ex, "engine failed to start");
+            ReportModelStatus(failureStatus, lifetime.Token);
         }
     }
 
@@ -443,6 +622,13 @@ public sealed class AppComposition : IAsyncDisposable
 
     private void OnSessionUnlocked() => ReinstallHookAfterWake("Session unlocked");
 
+    private void OnSessionEnding()
+    {
+        Log.Information("Windows session ending; shutting down cleanly");
+        Engine.PrepareForSystemShutdown();
+        shutdownCallback?.Invoke();
+    }
+
     /// <summary>
     /// DIST-03: Windows may drop WH_KEYBOARD_LL across power transitions; reinstall it on the hook thread.
     /// Events can arrive before Program calls Hook.Start(), so a failed reinstall is logged, not thrown.
@@ -481,7 +667,12 @@ public sealed class AppComposition : IAsyncDisposable
         await Runner.DisposeAsync().ConfigureAwait(false);
         try { await engineStart.ConfigureAwait(false); }
         catch (Exception ex) { Log.Debug(ex, "Engine start ended during shutdown"); }
+        // The switch is linked to lifetime (already cancelled) and disposes its own CTS. It is awaited after the
+        // engine because a reload past its point of no return only ends when the supervisor shuts down.
+        Task pendingSwitch;
+        lock (modelSwitchLock) pendingSwitch = modelSwitch;
         await Engine.DisposeAsync().ConfigureAwait(false);
+        await pendingSwitch.ConfigureAwait(false);
         clipboard.Dispose();
         lifetime.Dispose();
     }

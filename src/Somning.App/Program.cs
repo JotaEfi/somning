@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Serilog;
 using Somning.App.Composition;
 using Somning.App.Logging;
@@ -75,6 +76,8 @@ return await RunDictationAsync(audioSourceFactory, configure, dynamicAudio);
 // recovery and engine start in the background (neither awaited).
 static async Task<int> RunDictationAsync(Func<IAudioSource> audioSourceFactory, Action<AppComposition, Action>? configure, DynamicAudioSourceFactory? dynamicAudio = null)
 {
+    // Close Somning.App before lower-level OS/driver services tear down during Windows shutdown.
+    _ = SetProcessShutdownParameters(0x3FF, 0);
     LoggingSetup.Initialize();
     using var shutdown = new CancellationTokenSource();
     Console.CancelKeyPress += (_, e) => { e.Cancel = true; shutdown.Cancel(); };
@@ -132,3 +135,6 @@ static async Task<int> RunTranscribeFileAsync(string[] args)
     }
     finally { await Log.CloseAndFlushAsync(); }
 }
+
+[DllImport("kernel32.dll")]
+static extern bool SetProcessShutdownParameters(uint dwLevel, uint dwFlags);

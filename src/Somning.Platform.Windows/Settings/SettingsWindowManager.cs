@@ -11,6 +11,7 @@ public sealed class SettingsWindowManager : ISettingsWindow
     private readonly Dispatcher dispatcher;
     private readonly ISettingsProtector protector;
     private SettingsView? view;
+    private string? modelStatus; // dispatcher thread only
     private volatile bool isOpen;
     private bool disposed;
 
@@ -49,6 +50,7 @@ public sealed class SettingsWindowManager : ISettingsWindow
             }
 
             view = new SettingsView(currentSettings, AudioDeviceEnumerator.GetCaptureDevices(), protector);
+            view.SetModelStatus(modelStatus); // a download may already be running when the window opens
             view.Saved += onSave;
             view.Closed += (_, _) =>
             {
@@ -65,6 +67,16 @@ public sealed class SettingsWindowManager : ISettingsWindow
         if (disposed) return;
         isOpen = false;
         dispatcher.BeginInvoke(() => view?.Close());
+    }
+
+    public void SetModelStatus(string? message)
+    {
+        if (disposed) return;
+        dispatcher.BeginInvoke(() =>
+        {
+            modelStatus = message;
+            view?.SetModelStatus(message);
+        });
     }
 
     public void Dispose()

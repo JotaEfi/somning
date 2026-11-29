@@ -18,6 +18,7 @@ public sealed class PowerSessionListener : IDisposable
     public event Action? Resumed;
     public event Action? SessionLocked;
     public event Action? SessionUnlocked;
+    public event Action? SessionEnding;
 
     internal nint Handle => window;
 
@@ -82,8 +83,11 @@ public sealed class PowerSessionListener : IDisposable
 
     private nint WindowProc(nint hwnd, uint message, nuint wparam, nint lparam)
     {
+        if (message == 0x0011) return 1; // WM_QUERYENDSESSION: never block Windows shutdown or logoff.
+
         Action? handlers = message switch
         {
+            0x0016 => wparam != 0 ? SessionEnding : null, // WM_ENDSESSION
             0x0218 => wparam switch { 0x0004 => Suspended, 0x0012 or 0x0007 => Resumed, _ => null },
             0x02B1 => wparam switch { 0x7 => SessionLocked, 0x8 => SessionUnlocked, _ => null },
             _ => null
@@ -96,6 +100,7 @@ public sealed class PowerSessionListener : IDisposable
                 catch (Exception ex) { Trace.TraceError("Power/session event handler failed: {0}", ex); }
             }
         }
+        if (message == 0x0016) return 0;
         if (message == 0x0218) return 1;
         return DefWindowProc(hwnd, message, wparam, lparam);
     }

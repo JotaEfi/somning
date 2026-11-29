@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
 using Serilog;
@@ -23,7 +24,10 @@ public sealed class EngineSupervisor(string? enginePath = null, SupervisorOption
     private TaskCompletionSource<EngineMessage>? pending;
     private string? pendingRequestId;
     private string? requestedBackend;
+    private string? requestedModelFile;
+    private bool started;
     private bool disposing;
+    private volatile bool systemShuttingDown;
     private bool firstWorker = true;
     private TaskCompletionSource? activeRecovery;
     private int restartCount;
@@ -39,22 +43,164 @@ public sealed class EngineSupervisor(string? enginePath = null, SupervisorOption
     internal Process? ActiveProcess => worker?.Process;
     internal Task InferenceStarted => worker?.InferenceStarted ?? Task.CompletedTask;
 
+    /// <summary>
+    /// Stops any worker respawn attempts immediately when Windows signals session end/shutdown,
+    /// preventing child process launches while the OS is tearing down services.
+    /// </summary>
+    public void PrepareForSystemShutdown()
+    {
+        systemShuttingDown = true;
+        try { lifetime.Cancel(); }
+        catch (ObjectDisposedException) { }
+    }
+
     private void SetStatus(EngineStatus status)
     {
         lock (lifecycle) { Status = status; StatusChanged?.Invoke(status); }
     }
 
-    public Task StartAsync(string backend, CancellationToken ct)
+    // An optional parameter does not satisfy the two-parameter interface member, so it is mapped explicitly.
+    Task ITranscriber.StartAsync(string backend, CancellationToken ct) => StartAsync(backend, ct);
+
+    /// <param name="backend">Either "cpu" or "vulkan".</param>
+    /// <param name="ct">Cancels the initial start.</param>
+    /// <param name="modelFile">File name inside the models directory; null keeps the default model of the backend.</param>
+    public Task StartAsync(string backend, CancellationToken ct, string? modelFile = null)
     {
-        if (backend is not ("cpu" or "vulkan")) throw new ArgumentException("Invalid backend.", nameof(backend));
+        ValidateSelection(backend, modelFile);
         lock (lifecycle)
         {
             ObjectDisposedException.ThrowIf(disposing, this);
-            if (worker is not null || startTask != Task.CompletedTask) throw new InvalidOperationException("Engine already started.");
+            if (started) throw new InvalidOperationException("Engine already started.");
+            started = true;
             requestedBackend = backend;
+            requestedModelFile = modelFile;
             startTask = StartInitialAsync(backend, ct);
             return startTask;
         }
+    }
+
+    /// <summary>
+    /// Replaces the running worker with one using another backend/model. It queues behind the active transcription
+    /// and any recovery, so neither is interrupted. <paramref name="ct"/> only cancels that wait: once the old worker
+    /// is being stopped the swap runs to completion, so a caller cancellation never leaves the app without an engine.
+    /// When the new worker cannot start, the previous selection is restored and the original error is rethrown.
+    /// </summary>
+    public Task ReloadAsync(string backend, string? modelFile, CancellationToken ct)
+    {
+        ValidateSelection(backend, modelFile);
+        lock (lifecycle)
+        {
+            ObjectDisposedException.ThrowIf(disposing, this);
+            if (!started) throw new InvalidOperationException("Engine has not been started.");
+            return ReloadCoreAsync(backend, modelFile, lifetime.Token, ct);
+        }
+    }
+
+    private async Task ReloadCoreAsync(string backend, string? modelFile, CancellationToken lifetimeToken, CancellationToken ct)
+    {
+        await Task.Yield(); // Leaves the lifecycle lock held by ReloadAsync.
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetimeToken);
+        // Same order as TranscribeAsync -> RestartAsync: requestGate first, then restartGate.
+        await requestGate.WaitAsync(linked.Token);
+        try
+        {
+            await WaitForInitialStartAsync(linked.Token);
+            await restartGate.WaitAsync(linked.Token);
+            try { await SwapWorkerAsync(backend, modelFile, lifetimeToken); }
+            finally { restartGate.Release(); }
+        }
+        finally { requestGate.Release(); }
+    }
+
+    private async Task WaitForInitialStartAsync(CancellationToken ct)
+    {
+        Task initialStart;
+        lock (lifecycle) initialStart = startTask;
+        try { await initialStart.WaitAsync(ct); }
+        catch (Exception ex) when (!ct.IsCancellationRequested) { Log.Debug(ex, "Initial engine start had failed before reload"); }
+    }
+
+    private async Task SwapWorkerAsync(string backend, string? modelFile, CancellationToken lifetimeToken)
+    {
+        lifetimeToken.ThrowIfCancellationRequested();
+        var (previousBackend, previousModelFile) = (requestedBackend, requestedModelFile);
+        bool wasReady = Status == EngineStatus.Ready;
+        var old = worker;
+        worker = null; // Detached first so the exit monitor does not treat the shutdown as a crash.
+        session = null;
+        if (old is not null) await StopWorkerAsync(old, lifetimeToken);
+        try
+        {
+            await StartSelectionAsync(backend, modelFile, lifetimeToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log.Warning(ex, "Engine reload failed backend={Backend} model={Model}", backend, modelFile);
+            bool restored = wasReady && previousBackend is not null
+                && await TryRollBackAsync(previousBackend, previousModelFile, lifetimeToken);
+            if (!restored) SetStatus(EngineStatus.Failed);
+            throw;
+        }
+    }
+
+    private async Task StartSelectionAsync(string backend, string? modelFile, CancellationToken lifetimeToken)
+    {
+        restartPolicy = new RestartPolicy();
+        requestedBackend = backend;
+        requestedModelFile = modelFile;
+        await StartWorkerAsync(backend, lifetimeToken, initial: false);
+        // A faulted initial start must not keep failing requests once a worker is up.
+        lock (lifecycle) startTask = Task.CompletedTask;
+    }
+
+    private async Task<bool> TryRollBackAsync(string backend, string? modelFile, CancellationToken lifetimeToken)
+    {
+        try
+        {
+            await StartSelectionAsync(backend, modelFile, lifetimeToken);
+            return true;
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            Log.Error(ex, "Engine could not be restored after a failed reload");
+            return false;
+        }
+    }
+
+    private async Task StopWorkerAsync(EngineProcess current, CancellationToken ct)
+    {
+        try
+        {
+            if (!current.Process.HasExited) await ShutdownWorkerAsync(current).WaitAsync(options.EffectiveShutdownTimeout, ct);
+        }
+        catch (Exception ex) when (ex is IOException or TimeoutException or InvalidOperationException or OperationCanceledException)
+        {
+            Log.Debug("Worker did not shut down gracefully; killing it");
+            try { current.Kill(); await current.WaitForExitAsync(CancellationToken.None); }
+            catch (Exception kill) when (kill is InvalidOperationException or Win32Exception) { Log.Debug(kill, "Worker kill unavailable"); }
+        }
+        finally { await current.DisposeAsync(); }
+    }
+
+    private static void ValidateSelection(string backend, string? modelFile)
+    {
+        if (backend is not ("cpu" or "vulkan")) throw new ArgumentException("Invalid backend.", nameof(backend));
+        if (modelFile is null) return;
+        if (string.IsNullOrWhiteSpace(modelFile) || modelFile is "." or ".." || modelFile.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            throw new ArgumentException("Model must be a file name inside the models directory.", nameof(modelFile));
+    }
+
+    /// <summary>
+    /// Model for a worker on <paramref name="backend"/>. When recovery falls back to another backend, the standard
+    /// model keeps its per-backend quantization; the smaller profiles use the same file everywhere.
+    /// </summary>
+    internal static string ResolveModelFile(string backend, string? requestedBackend, string? requestedModelFile)
+    {
+        string backendDefault = backend == "cpu" ? EngineDefaults.CpuFallbackModelFile : EngineDefaults.ModelFile;
+        if (requestedModelFile is null) return backendDefault;
+        bool isStandard = requestedModelFile is EngineDefaults.ModelFile or EngineDefaults.CpuFallbackModelFile;
+        return isStandard && backend != requestedBackend ? backendDefault : requestedModelFile;
     }
 
     private async Task StartInitialAsync(string backend, CancellationToken ct)
@@ -62,7 +208,7 @@ public sealed class EngineSupervisor(string? enginePath = null, SupervisorOption
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetime.Token);
         string nextBackend = backend;
         bool initial = true;
-        while (!disposing && !linked.IsCancellationRequested)
+        while (!disposing && !systemShuttingDown && !linked.IsCancellationRequested)
         {
             try
             {
@@ -71,6 +217,7 @@ public sealed class EngineSupervisor(string? enginePath = null, SupervisorOption
             }
             catch (Exception ex) when (ex is IOException or TimeoutException or InvalidOperationException)
             {
+                if (disposing || systemShuttingDown || linked.IsCancellationRequested) return;
                 Log.Warning(ex, "Engine worker startup failed");
                 var decision = DecideRestart(nextBackend, ex.Message);
                 if (decision is RestartDecision.GiveUp)
@@ -97,7 +244,7 @@ public sealed class EngineSupervisor(string? enginePath = null, SupervisorOption
             RedirectStandardOutput = true, RedirectStandardError = true, StandardInputEncoding = new UTF8Encoding(false),
             StandardOutputEncoding = new UTF8Encoding(false), StandardErrorEncoding = new UTF8Encoding(false)
         };
-        string model = backend == "cpu" ? EngineDefaults.CpuFallbackModelFile : EngineDefaults.ModelFile;
+        string model = ResolveModelFile(backend, requestedBackend, requestedModelFile);
         foreach (var arg in new[] { "--backend", backend, "--model", Path.Combine(modelsDir, model),
             "--vad", Path.Combine(modelsDir, EngineDefaults.VadModelFile), "--flash-attn",
             EngineDefaults.FlashAttention ? "on" : "off", "--threads", EngineDefaults.Threads.ToString(),
@@ -241,21 +388,22 @@ public sealed class EngineSupervisor(string? enginePath = null, SupervisorOption
     private async Task MonitorWorkerExitAsync(EngineProcess source)
     {
         await source.Exited;
-        if (disposing || !ReferenceEquals(worker, source) || Status != EngineStatus.Ready) return;
+        if (disposing || systemShuttingDown || !ReferenceEquals(worker, source) || Status != EngineStatus.Ready) return;
         try { await RestartAsync(source, "worker process exited"); }
-        catch (OperationCanceledException) when (disposing) { }
+        catch (OperationCanceledException) when (disposing || systemShuttingDown) { }
         catch (Exception ex) when (ex is IOException or TimeoutException or InvalidOperationException or ObjectDisposedException)
         { Log.Warning(ex, "Background engine recovery failed"); SetStatus(EngineStatus.Failed); }
     }
 
     private async Task<bool> RestartAsync(EngineProcess failedWorker, string reason)
     {
+        if (disposing || systemShuttingDown) return false;
         CancellationToken recoveryToken = lifetime.Token;
         await restartGate.WaitAsync(recoveryToken);
         TaskCompletionSource? recovery = null;
         try
         {
-            if (!ReferenceEquals(worker, failedWorker)) return Status == EngineStatus.Ready;
+            if (disposing || systemShuttingDown || !ReferenceEquals(worker, failedWorker)) return Status == EngineStatus.Ready;
             recovery = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             lock (lifecycle)
             {
@@ -345,7 +493,7 @@ public sealed class EngineSupervisor(string? enginePath = null, SupervisorOption
         var current = worker;
         if (pending is { } request) request.TrySetResult(new ErrorMessage("shutdown", "shutdown", ""));
         try { await startTask.WaitAsync(options.EffectiveShutdownTimeout); }
-        catch (Exception ex) when (ex is IOException or TimeoutException or OperationCanceledException or InvalidOperationException)
+        catch (Exception ex) when (ex is IOException or TimeoutException or OperationCanceledException or InvalidOperationException or Win32Exception)
         { Log.Debug("Engine startup ended during shutdown"); }
         await restartGate.WaitAsync();
         current = worker;

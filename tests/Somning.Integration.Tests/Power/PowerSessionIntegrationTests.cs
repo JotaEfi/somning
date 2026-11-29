@@ -19,6 +19,8 @@ public sealed class PowerSessionIntegrationTests
 {
     private const uint WmPowerBroadcast = 0x0218;
     private const uint WmWtsSessionChange = 0x02B1;
+    private const uint WmQueryEndSession = 0x0011;
+    private const uint WmEndSession = 0x0016;
     private const uint PbtApmSuspend = 0x0004;
     private const uint PbtApmResumeAutomatic = 0x0012;
     private const uint PbtApmResumeSuspend = 0x0007;
@@ -43,6 +45,9 @@ public sealed class PowerSessionIntegrationTests
 
     [DllImport("user32.dll", EntryPoint = "PostMessageW", SetLastError = true)]
     private static extern bool PostMessage(nint hWnd, uint msg, nuint wParam, nint lParam);
+
+    [DllImport("user32.dll", EntryPoint = "SendMessageW", SetLastError = true)]
+    private static extern nint SendMessage(nint hWnd, uint msg, nuint wParam, nint lParam);
 
     private static Channel<KeyEvent> Queue() => Channel.CreateBounded<KeyEvent>(
         new BoundedChannelOptions(64) { FullMode = BoundedChannelFullMode.DropWrite, SingleReader = true });
@@ -77,6 +82,26 @@ public sealed class PowerSessionIntegrationTests
 
         Assert.True(PostMessage(listener.Handle, WmWtsSessionChange, WtsSessionUnlock, 0));
         Assert.True(SpinWait.SpinUntil(() => Volatile.Read(ref unlocked) == 1, Timeout));
+    }
+
+    [Fact]
+    public void EndSessionMessages_AllowShutdownAndRaiseSessionEnding()
+    {
+        Requires.Desktop();
+        using var listener = new PowerSessionListener();
+        int ending = 0;
+        listener.SessionEnding += () => Interlocked.Increment(ref ending);
+
+        Assert.Equal(1, SendMessage(listener.Handle, WmQueryEndSession, 0, 0));
+        Assert.Equal(0, Volatile.Read(ref ending));
+
+        // Cancelled shutdown (wParam=0) must not trigger SessionEnding.
+        Assert.Equal(0, SendMessage(listener.Handle, WmEndSession, 0, 0));
+        Assert.Equal(0, Volatile.Read(ref ending));
+
+        // Confirmed Windows shutdown (wParam=1) raises SessionEnding.
+        Assert.Equal(0, SendMessage(listener.Handle, WmEndSession, 1, 0));
+        Assert.Equal(1, Volatile.Read(ref ending));
     }
 
     [Fact]

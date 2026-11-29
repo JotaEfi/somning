@@ -1,5 +1,12 @@
 ﻿# Histórico de versões
 
+## 1.1.0 — Modo leve, modelos locais leves e tamanho salvo (2026-11-28)
+
+- **Configurações adaptativas e tamanho salvo:** em telas menores (notebooks), a janela de Configurações já abre com altura reduzida e proporcional à área útil; qualquer redimensionamento manual passa a ser salvo e restaurado ao reabrir (com ajuste automático ao monitor atual).
+- **Modo leve em Comportamento:** nova opção que desativa o efeito de vidro/blur da janela de Configurações (mantendo a gota de voz intacta) e alterna automaticamente a transcrição local para o modelo leve em CPU.
+- **Modelos locais leves sob demanda:** novos perfis em *Transcrição → Modelo local* (**Padrão · Large Turbo**, **Leve · Small `190 MB`** e **Ultraleve · Base `60 MB`**), baixados sob demanda com verificação SHA-256 e recarregados no motor em tempo real sem reiniciar o app.
+- **Encerramento limpo no desligamento do Windows:** tratamento de `WM_QUERYENDSESSION`/`WM_ENDSESSION`, desligamento antecipado do app, bloqueio de respawn do motor durante o shutdown e supressão de popups de erro do `Somning.Engine.exe` ao finalizar a sessão.
+
 ## 1.0.9 — Nova aba de Configurações (2026-11-22)
 
 - **Configurações redimensionáveis e responsivas:** a janela de Configurações agora pode ser redimensionada livremente pelo canto inferior direito (`MinWidth 400`, `MinHeight 380`), com barra de rolagem fina e layout responsivo em 3 colunas a partir de `720 px` de largura.

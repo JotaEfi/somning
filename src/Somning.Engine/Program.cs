@@ -1,9 +1,23 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Text;
 using Somning.Engine;
 using Somning.Engine.Protocol;
 using Whisper.net.LibraryLoader;
 using Whisper.net.Logger;
+
+// Suppress Windows critical-error / crash popups and exit quietly on Windows logoff/shutdown.
+_ = NativeShutdown.SetErrorMode(NativeShutdown.SemFailCriticalErrors | NativeShutdown.SemNoGpFaultErrorBox);
+NativeShutdown.ConsoleCtrlHandler? ctrlHandler = ctrlType =>
+{
+    if (ctrlType is NativeShutdown.CtrlLogoffEvent or NativeShutdown.CtrlShutdownEvent)
+    {
+        Environment.Exit(0);
+        return true;
+    }
+    return false;
+};
+_ = NativeShutdown.SetConsoleCtrlHandler(ctrlHandler, true);
 
 Console.InputEncoding = Console.OutputEncoding = new UTF8Encoding(false);
 CultureInfo.DefaultThreadCurrentCulture = CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
@@ -45,4 +59,21 @@ using (var executor = new InferenceExecutor(host, options, observer, Write))
     reader.Start();
     await executor.RunAsync();
 }
+GC.KeepAlive(ctrlHandler);
 return 0;
+
+internal static class NativeShutdown
+{
+    public const uint SemFailCriticalErrors = 0x0001;
+    public const uint SemNoGpFaultErrorBox = 0x0002;
+    public const uint CtrlLogoffEvent = 5;
+    public const uint CtrlShutdownEvent = 6;
+
+    [DllImport("kernel32.dll")]
+    public static extern uint SetErrorMode(uint uMode);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool SetConsoleCtrlHandler(ConsoleCtrlHandler handler, bool add);
+
+    public delegate bool ConsoleCtrlHandler(uint ctrlType);
+}

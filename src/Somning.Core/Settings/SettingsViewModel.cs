@@ -20,6 +20,8 @@ public sealed class SettingsViewModel
         StartWithWindows = CurrentSettings.StartWithWindows;
         CustomVocabulary = CurrentSettings.CustomVocabulary;
         CloudProvider = CurrentSettings.CloudProvider;
+        LightweightMode = CurrentSettings.LightweightMode;
+        LocalModelProfile = CurrentSettings.LocalModelProfile;
         ApiKey = string.Empty;
         UpdateConflictWarning();
     }
@@ -39,6 +41,8 @@ public sealed class SettingsViewModel
     public bool StartWithWindows { get; set; }
     public string CustomVocabulary { get; set; }
     public string CloudProvider { get; set; }
+    public bool LightweightMode { get; set; }
+    public string LocalModelProfile { get; set; }
     public string ApiKey { get; set; }
 
     public void UpdateHotkey(HotkeyBinding binding)
@@ -69,6 +73,8 @@ public sealed class SettingsViewModel
             StartWithWindows = StartWithWindows,
             CustomVocabulary = CustomVocabulary.Trim(),
             CloudProvider = CloudProvider,
+            LightweightMode = LightweightMode,
+            LocalModelProfile = LocalModelProfile,
             EncryptedApiKey = encryptedApiKey ?? CurrentSettings.EncryptedApiKey
         };
     }
